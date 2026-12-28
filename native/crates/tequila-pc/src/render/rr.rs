@@ -814,7 +814,7 @@ fn prune_due(frame: u64, trim: bool, through: impl FnOnce(Instant) -> bool) -> b
 
 fn poll(short: bool) {
     static RETIRE: OnceLock<bool> = OnceLock::new();
-    // This also runs before DLSS has installed LISTS and after switching away.
+    // Keep polling after switching upscalers, including when NGX was never installed.
     if prune_due(super::frames::now(), dlss_inputs::vram_trim(), |at| LISTS.get().is_none_or(|lists| lists.through(at))) {
         super::overlap::prune();
         super::raw::prune();

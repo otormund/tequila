@@ -1507,6 +1507,45 @@ mod tests {
     }
 
     #[test]
+    fn an_other_retired_before_first_evaluation_is_polled_with_the_installed_lists() {
+        // A local stand-in for the renderer's lists and the once-installed monitor.
+        let renderer = Arc::new(AtomicBool::new(false));
+        let lists = OnceLock::new();
+        super::super::start::install_watched(&renderer, |_| Ok(()), |r| {
+            assert!(lists.set(r.clone()).is_ok());
+        }).unwrap();
+
+        // Creation and destruction need not have recorded an evaluation at all.
+        let others = Arc::new(Mutex::new(Vec::new()));
+        let releases = retired_probe(&others, Instant::now());
+        let poll = || {
+            if let Some(lists) = lists.get() {
+                sweep_with(&others, None, |_| lists.load(Acquire));
+            }
+        };
+
+        poll();
+        assert_eq!(releases.load(Relaxed), 0, "unfinished lists");
+        renderer.store(true, Release);
+        poll();
+        assert_eq!(releases.load(Relaxed), 1, "no evaluation was needed to install the list monitor");
+        assert!(Arc::ptr_eq(lists.get().unwrap(), &renderer));
+        poll();
+        assert_eq!(releases.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_failed_renderer_installation_does_not_bind_its_lists() {
+        let renderer = Arc::new(AtomicBool::new(false));
+        let lists = OnceLock::new();
+        let result = super::super::start::install_watched(&renderer, |_| Err("installation failed".into()), |r| {
+            assert!(lists.set(r.clone()).is_ok());
+        });
+        assert_eq!(result, Err("installation failed".into()));
+        assert!(lists.get().is_none());
+    }
+
+    #[test]
     fn a_retired_other_is_released_without_ngx_once_its_lists_are_through() {
         let others = Arc::new(Mutex::new(Vec::new()));
         let at = Instant::now();

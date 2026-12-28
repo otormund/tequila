@@ -335,8 +335,19 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if super::pt::switch_pending() {
         super::pt::on_frame_reset(super::rr::on() && super::upscaler::who() == super::upscaler::Who::Dlss);
     }
-    unsafe { hooks::install(base, r, lists, screen, made) }.map_err(|e| format!("PC renderer: {e}"))?;
+    install_watched(
+        &r,
+        |renderer| unsafe { hooks::install(base, renderer.clone(), lists, screen, made) },
+        |renderer| super::rr::watch(renderer),
+    ).map_err(|e| format!("PC renderer: {e}"))?;
     tracing::info!("PC renderer: it is in the engine's place");
+    Ok(())
+}
+
+/// Complete installation before binding the renderer's queues to the retirement monitor.
+pub(super) fn install_watched<T>(renderer: &T, install: impl FnOnce(&T) -> Result<(), String>, watch: impl FnOnce(&T)) -> Result<(), String> {
+    install(renderer)?;
+    watch(renderer);
     Ok(())
 }
 
