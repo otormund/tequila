@@ -36,6 +36,7 @@ use crate::d3d::err;
 const STEP: [u64; 2] = [4 << 10, 64 << 10];
 /// Bytes of a heap for either. (A larger texture gets one of its own size.)
 const HEAP: [u64; 2] = [4 << 20, 32 << 20];
+const EXPERIMENT_HEAP: u64 = 16 << 20;
 /// A heap with nothing in it stays so long.
 const KEPT: Duration = Duration::from_secs(5);
 const KEPT_PLENTY: Duration = Duration::from_secs(20);
@@ -92,6 +93,8 @@ struct Options {
     casts: bool,
     allocation_size: bool,
     trim: bool,
+    normal_heap: u64,
+    heap_trace: bool,
 }
 
 impl Options {
@@ -107,8 +110,15 @@ impl Options {
             casts: on("LARP_PC_FILES_CARD_CASTS"),
             allocation_size: on("LARP_PC_FILES_CARD_ALLOCATION_SIZE"),
             trim: on("LARP_PC_FILES_CARD_TRIM"),
+            normal_heap: normal_heap(std::env::var("LARP_PC_FILES_CARD_HEAP_MIB").ok().as_deref()),
+            heap_trace: std::env::var("LARP_PC_FILES_CARD_HEAP_TRACE").as_deref() == Ok("1"),
         }
     }
+}
+
+/// Only an explicit session-wide 16 MiB experiment changes the normal texture heap.
+fn normal_heap(value: Option<&str>) -> u64 {
+    if value == Some("16") { EXPERIMENT_HEAP } else { HEAP[1] }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -226,9 +236,16 @@ struct Heaps {
     all: [Vec<Option<Heap>>; 2],
     /// For requests of at least 1, 2, 4, ... 32 steps, every earlier heap has too short a longest stretch.
     first: [[usize; 6]; 2],
+    trace: Option<HeapTrace>,
 }
 
 impl Heaps {
+    fn note(&mut self, place: Place, heap_bytes: u64, beside: bool, action: HeapAction, only_free: bool, recovering: bool) {
+        if let Some(trace) = &mut self.trace {
+            trace.note(HeapEvent { place, heap_bytes, beside, action, only_free, recovering });
+        }
+    }
+
     fn start(&mut self, kind: usize, bytes: u64) -> usize {
         let class = (bytes / STEP[kind]).ilog2().min(5) as usize;
         let need = STEP[kind] << class;
@@ -283,6 +300,44 @@ struct Place {
     heap: usize,
     at: u64,
     bytes: u64,
+}
+
+/// Bounded, opt-in allocation trace. Place is a heap-local offset, never a GPU or title address.
+/// This records successful placement/return events, not failed requests, physical residency or actual empty-heap reclamation.
+/// Capture separately from performance measurements. Only a nontruncated stream with its final marker is complete.
+const HEAP_TRACE_LIMIT: usize = 16_384;
+
+#[derive(Clone, Copy, Debug)]
+enum HeapAction {
+    Reuse,
+    Create,
+    Return,
+}
+
+#[derive(Clone, Copy)]
+struct HeapEvent {
+    place: Place,
+    heap_bytes: u64,
+    beside: bool,
+    action: HeapAction,
+    only_free: bool,
+    recovering: bool,
+}
+
+#[derive(Default)]
+struct HeapTrace {
+    events: Vec<(usize, HeapEvent)>,
+    seen: usize,
+    announced_truncation: bool,
+}
+
+impl HeapTrace {
+    fn note(&mut self, event: HeapEvent) {
+        if self.seen < HEAP_TRACE_LIMIT {
+            self.events.push((self.seen, event));
+        }
+        self.seen = self.seen.saturating_add(1);
+    }
 }
 
 /// Where a texture lies. Its memory goes back when the last who holds this lets go: whoever shows the resource, or has it in a list, does.
@@ -657,6 +712,7 @@ impl Drop for Card {
             // SAFETY: our fence; without an event the call returns when it has come so far.
             let _ = unsafe { self.fence.SetEventOnCompletion(sent, HANDLE::default()) };
         }
+        self.flush_heap_trace(true);
     }
 }
 
@@ -673,6 +729,7 @@ impl Card {
             let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
             let asked = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32);
             let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).and_then(|f| f.EnumAdapterByLuid(device.GetAdapterLuid())).ok();
+            let trace = options.heap_trace.then(HeapTrace::default);
             let card = Arc::new(Card {
                 options,
                 queue,
@@ -680,7 +737,7 @@ impl Card {
                 sent: Mutex::new(0),
                 broken_blocks: asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool(),
                 sizes: AllocationSizes::default(),
-                heaps: Mutex::default(),
+                heaps: Mutex::new(Heaps { trace, ..Default::default() }),
                 grow: Mutex::default(),
                 graves: Mutex::default(),
                 moves: Mutex::default(),
@@ -706,6 +763,36 @@ impl Card {
         }
     }
 
+    fn heap_size(&self, kind: usize) -> u64 {
+        if kind == 0 { HEAP[0] } else { self.options.normal_heap }
+    }
+
+    fn flush_heap_trace(&self, finished: bool) {
+        if !self.options.heap_trace {
+            return;
+        }
+        let (events, truncated, seen) = {
+            let mut h = lock(&self.heaps);
+            let Some(t) = &mut h.trace else { return };
+            let truncated = t.seen > HEAP_TRACE_LIMIT && !t.announced_truncation;
+            t.announced_truncation |= truncated;
+            (std::mem::take(&mut t.events), truncated, t.seen)
+        };
+        for (seq, event) in events {
+            let p = event.place;
+            tracing::info!(
+                "PC renderer: file heap trace seq={seq} {:?} kind={} heap={} offset={} bytes={} heap_bytes={} beside={} only_free={} recovering={}",
+                event.action, p.kind, p.heap, p.at, p.bytes, event.heap_bytes, event.beside, event.only_free, event.recovering
+            );
+        }
+        if truncated {
+            tracing::info!("PC renderer: file heap allocation trace truncated after {HEAP_TRACE_LIMIT} events");
+        }
+        if finished {
+            tracing::info!("PC renderer: file heap allocation trace ended: {seen} events, complete={}", seen <= HEAP_TRACE_LIMIT);
+        }
+    }
+
     /// Counts what the card would not do, and says the first few.
     fn failed(&self, why: &str) {
         self.counts.failed.fetch_add(1, Relaxed);
@@ -719,7 +806,7 @@ impl Card {
     /// A stretch of a heap of this kind for a texture, and the heap.
     fn take(&self, kind: usize, bytes: u64, of: &Weak<Tex>, only_free: bool, since: Option<Instant>) -> Result<Option<(ID3D12Heap, Place)>, String> {
         let bytes = bytes.max(1).next_multiple_of(STEP[kind]);
-        let size = HEAP[kind].max(bytes);
+        let size = self.heap_size(kind).max(bytes);
         let mut growing = None;
         let (mut held, full) = loop {
             let mut heaps = lock(&self.heaps);
@@ -737,7 +824,10 @@ impl Card {
                         h.empty = None;
                         h.used += bytes;
                         h.of.insert(at, of.clone());
-                        return Ok(Some((h.heap.clone(), Place { kind, heap: n, at, bytes })));
+                        let (heap, heap_bytes) = (h.heap.clone(), h.bytes);
+                        let place = Place { kind, heap: n, at, bytes };
+                        heaps.note(place, heap_bytes, beside, HeapAction::Reuse, only_free, since.is_some());
+                        return Ok(Some((heap, place)));
                     }
                 }
             }
@@ -803,7 +893,9 @@ impl Card {
         if self.options.heap_search {
             heaps.available(kind, n);
         }
-        Ok(Some((heap, Place { kind, heap: n, at, bytes })))
+        let place = Place { kind, heap: n, at, bytes };
+        heaps.note(place, size, beside, HeapAction::Create, only_free, since.is_some());
+        Ok(Some((heap, place)))
     }
 
     fn empties(&self) {
@@ -826,9 +918,11 @@ impl Card {
             if h.used == 0 {
                 h.empty = Some(Instant::now());
             }
+            let (heap_bytes, beside) = (h.bytes, h.beside);
             if self.options.heap_search {
                 heaps.available(p.kind, p.heap);
             }
+            heaps.note(p, heap_bytes, beside, HeapAction::Return, false, false);
         }
     }
 
@@ -839,6 +933,7 @@ impl Card {
         let since = self.moving();
         let (mut moves, mut priority, mut busy) = (Vec::new(), Vec::new(), false);
         for (kind, heaps) in lock(&self.heaps).all.iter_mut().enumerate() {
+            let nominal = self.heap_size(kind);
             let (mut all, mut free, mut closing) = (0, 0, 0);
             for h in heaps.iter_mut().flatten() {
                 if h.closing.is_some_and(|c| c.elapsed() >= STUBBORN) {
@@ -866,16 +961,16 @@ impl Card {
                 continue;
             }
             if closing == 0
-                && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), HEAP[kind])
-                && (from || limit::ordinary_has(HEAP[kind]))
-                && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == HEAP[kind]).min_by_key(|h| h.used)
+                && let Some(from) = turns(limit::beside(), self.left.load(Relaxed), nominal)
+                && (from || limit::ordinary_has(nominal))
+                && let Some(h) = heaps.iter_mut().flatten().filter(|h| h.beside == from && rested(h) && h.bytes == nominal).min_by_key(|h| h.used)
             {
                 h.closing = Some(Instant::now());
                 let queue = if super::dlss_inputs::vram_trim() { &mut priority } else { &mut moves };
                 queue.extend(h.of.values().map(|t| (t.clone(), Move::Turn)));
                 continue;
             }
-            if defer || closing >= if short { 3 } else { 1 } || !fragmented(all, free, HEAP[kind], short, compact) {
+            if defer || closing >= if short { 3 } else { 1 } || !fragmented(all, free, nominal, short, compact) {
                 continue;
             }
             // (Some is lost where the others have it in short stretches.)
@@ -1412,6 +1507,11 @@ impl Card {
     pub(super) fn line(&self) -> String {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
+        let experiment = if self.options.heap_trace || self.heap_size(1) != HEAP[1] {
+            format!(", {} MiB nominal", self.heap_size(1) >> 20)
+        } else {
+            String::new()
+        };
         let (all, free, beside) = self.usage();
         let (heaps, small) = {
             let h = lock(&self.heaps);
@@ -1419,7 +1519,7 @@ impl Card {
         };
         let room = lock(&self.room).all.len();
         format!(
-            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
+            "{} textures there with {} MiB in {heaps} heaps and {small} small ones ({} MiB, {} free{experiment}); {} made in {:.0} ms ({} failed); {} lists copied {} MiB in {} parts and {} \
              from older textures; {room} buffers for rows, {} waits for room; {} read back; {} moved with {} MiB, {} heaps emptied so, {} not; {} MiB of heaps beside the card, {} MiB moved out by Windows; \
              VRAM {:?}, {} burst checks, {} empty lists avoided, {} extra jobs batched, {} allocation queries reused, {} lists ahead of finer levels",
             n(&c.alive),
@@ -1893,6 +1993,7 @@ impl Worker {
         };
         // (Outside the locks: it takes a while.)
         drop(chunks);
+        card.flush_heap_trace(false);
     }
 
     /// Sleeps until there is something to do.
@@ -1911,7 +2012,104 @@ impl Worker {
 mod tests {
     use super::super::files_tiles::tests::{described, painted};
     use super::super::testgpu::Gpu;
+
+    fn required_gpu() -> Option<Gpu> {
+        let gpu = Gpu::get();
+        if std::env::var("TEQUILA_REQUIRE_TEST_GPU").as_deref() == Ok("1") {
+            assert!(gpu.is_some(), "a D3D12 test device was required");
+        }
+        gpu
+    }
     use super::*;
+
+    #[test]
+    fn normal_heap_experiment_is_explicit_and_keeps_alignment() {
+        assert_eq!([None, Some("32"), Some("8"), Some(""), Some("16 ")].map(normal_heap), [HEAP[1]; 5]);
+        assert_eq!(normal_heap(Some("16")), EXPERIMENT_HEAP);
+
+        let Some(gpu) = required_gpu() else { return };
+        for nominal in [HEAP[1], EXPERIMENT_HEAP] {
+            let card = Card::with(&gpu.device, Options { normal_heap: nominal, heap_trace: true, ..Options::new() }).unwrap();
+            let take = |kind, bytes| card.take(kind, bytes, &Weak::new(), false, None).unwrap().unwrap().1;
+            let small = take(0, STEP[0] + 1);
+            let ordinary = take(1, (10 << 20) + 1);
+            let oversized = take(1, 40 << 20);
+            assert_eq!((small.bytes, ordinary.bytes, oversized.bytes), (2 * STEP[0], (10 << 20) + STEP[1], 40 << 20));
+            assert_eq!(card.memory().0, HEAP[0] + nominal + (40 << 20));
+            card.give(ordinary);
+            {
+                let h = lock(&card.heaps);
+                let t = h.trace.as_ref().unwrap();
+                assert_eq!(t.seen, 4);
+                let events: Vec<_> = t.events.iter().map(|(_, e)| (e.place, e.heap_bytes)).collect();
+                assert_eq!(events, [(small, HEAP[0]), (ordinary, nominal), (oversized, 40 << 20), (ordinary, nominal)]);
+            }
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn heap_trace_has_a_hard_limit_without_a_gpu() {
+        let mut trace = HeapTrace::default();
+        let event = HeapEvent { place: Place { kind: 1, heap: 0, at: 0, bytes: STEP[1] }, heap_bytes: HEAP[1], beside: false, action: HeapAction::Create, only_free: false, recovering: false };
+        for _ in 0..HEAP_TRACE_LIMIT + 3 {
+            trace.note(event);
+        }
+        assert_eq!((trace.events.len(), trace.seen), (HEAP_TRACE_LIMIT, HEAP_TRACE_LIMIT + 3));
+        assert_eq!(trace.events.last().unwrap().0, HEAP_TRACE_LIMIT - 1);
+    }
+
+    #[test]
+    fn heap_granularity_replay_has_both_wins_and_costs() {
+        // A CPU model of Card::take (first heap, shortest hole), without the renderer's residency policy.
+        fn replay(nominal: u64, requests: &[(u64, bool)]) -> (u64, u64, usize) {
+            let mut heaps: Vec<(u64, Stretches)> = Vec::new();
+            let mut returned = Vec::new();
+            for &(size, transient) in requests {
+                let mut placed = None;
+                for (i, (_, heap)) in heaps.iter_mut().enumerate() {
+                    if let Some(at) = heap.take(size) {
+                        placed = Some((i, at));
+                        break;
+                    }
+                }
+                let (i, at) = placed.unwrap_or_else(|| {
+                    let capacity = nominal.max(size);
+                    let mut heap = Stretches::of(capacity);
+                    let at = heap.take(size).unwrap();
+                    heaps.push((capacity, heap));
+                    (heaps.len() - 1, at)
+                });
+                if transient {
+                    returned.push((i, at, size));
+                }
+            }
+            let peak = heaps.iter().map(|(bytes, _)| *bytes).sum();
+            for (i, at, bytes) in returned {
+                heaps[i].1.give(at, bytes);
+            }
+            // At this point only, model reclamation of all completely empty heaps.
+            let live = heaps.iter().filter(|(size, heap)| heap.longest < *size).map(|(size, _)| *size).sum();
+            (peak, live, heaps.len())
+        }
+
+        let pairs: Vec<_> = (0..64).flat_map(|_| [(8 << 20, false), (24 << 20, true)]).collect();
+        assert_eq!(replay(HEAP[1], &pairs), (2048 << 20, 2048 << 20, 64));
+        assert_eq!(replay(EXPERIMENT_HEAP, &pairs), (2048 << 20, 512 << 20, 96));
+        let adverse = [(10 << 20, false); 3];
+        assert_eq!(replay(HEAP[1], &adverse), (32 << 20, 32 << 20, 1));
+        assert_eq!(replay(EXPERIMENT_HEAP, &adverse), (48 << 20, 48 << 20, 3));
+    }
+
+    #[test]
+    fn experimental_heap_size_is_used_by_the_card() {
+        let Some(gpu) = required_gpu() else { return };
+        let card = Card::new(&gpu.device).unwrap();
+        let expected = if std::env::var("LARP_PC_FILES_CARD_HEAP_MIB").as_deref() == Ok("16") { 16 << 20 } else { HEAP[1] };
+        let (_, p) = card.take(1, 10 << 20, &Weak::new(), false, None).unwrap().unwrap();
+        assert_eq!(p.bytes, 10 << 20);
+        assert_eq!(card.memory().0, expected);
+    }
 
     #[test]
     fn headroom_only_accelerates_the_existing_pressure_tiers() {
@@ -2861,6 +3059,7 @@ mod tests {
 }
 
 fn fetch_back_step(now: Back, stayed: u64, outside: u64, used: u64, room: u64, beside: bool) -> Option<(Back, u64)> {
+    // Keep the existing conservative recovery margin even during the 16 MiB allocation experiment.
     let has_left = !beside || limit::left([used, room]) >= HEAP[1] as i64;
     let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room && has_left;
     let abort = used + HEAP[1] > room || !has_left;

@@ -333,10 +333,21 @@ read it waits (`Views::bring`), up to 50 ms, for one that is on its way; never f
 Whole textures nobody shows any more are kept by their name in the files and their first level, for as long as Windows says the card has room (1 GB is left
 to everybody else), the oldest go first. When the engine wants one again nothing is read.
 
-Memory comes in heaps of 64 MiB, dealt out in steps of 64 KiB; textures whose finest level has at most 64 KiB come from heaps of 4 MiB in steps of 4 KiB. The
+Memory comes in nominal heaps of 32 MiB, dealt out in steps of 64 KiB; textures eligible for the small alignment come from heaps of 4 MiB in steps of 4 KiB. A texture larger than its nominal heap gets a heap of its own size. The
 first heap with room is taken, so that the last ones run empty and go. When the card is short of memory, and when many heaps have holes, the textures that are
 left in the emptiest move together: each is copied into a new place, its slots change over, and the old one goes when the last list that read it
 is done. (A trip into the rain went 824 MB over the card's memory before, 52 MB with it.)
+
+For an isolated experiment, set `LARP_PC_FILES_CARD_HEAP_MIB=16` before starting the Native Renderer. The value is read once when the files' card is
+created; absent, invalid and other values keep the normal 32 MiB size. Small heaps, staging buffers, texture quality and the conservative recovery
+headroom do not change. Compare identical workloads before choosing a heap size: more, smaller heaps can also cost memory and CPU time.
+
+`LARP_PC_FILES_CARD_HEAP_TRACE=1` writes a bounded prefix of successful placement and return events to the info log. Sequence numbers, heap-local
+offsets and sizes identify allocation lifetimes without title addresses. Failed/no-placement requests and actual empty-heap reclamation are not
+recorded; this stream alone is not an exact allocator replay or GPU-residency measurement. Run tracing separately from performance benchmarks,
+since logging can add work to the streaming thread. Require an end marker with `complete=true` and no skipped sequence numbers for a complete
+recording of the captured card lifetime; the marker may be absent if the process terminates before the card is dropped. A trace reporting
+truncation is only a prefix.
 
 **Nobody hands a slot what it is to show.** A slot hears "look again" and looks itself, under its own lock (`Shows::arrived`, `awaited`: they get a
 function to ask, not an answer). Two threads that each carry an answer of their own time to a slot may arrive in the wrong order: the older one stood
