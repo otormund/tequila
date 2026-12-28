@@ -10,6 +10,121 @@ use crate::system::pieces;
 /// Room for builds to work in, at first. A build that needs more gets it.
 const BENCH: u64 = 32 << 20;
 const IDLE_BENCHES: usize = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScratchMode {
+    Off,
+    Trace,
+    Trim,
+}
+
+fn wanted_scratch_mode(value: Option<&str>) -> ScratchMode {
+    let value = value.unwrap_or_default().trim();
+    if value.eq_ignore_ascii_case("trace") {
+        ScratchMode::Trace
+    } else if value.eq_ignore_ascii_case("trim") || rays::enabled(value) {
+        ScratchMode::Trim
+    } else {
+        ScratchMode::Off
+    }
+}
+
+fn scratch_mode() -> ScratchMode {
+    static MODE: std::sync::OnceLock<ScratchMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| wanted_scratch_mode(std::env::var("LARP_PC_RT_SCRATCH_TRIM").ok().as_deref()))
+}
+
+const SCRATCH_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
+const SCRATCH_TIGHT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The pipeline worker alone samples this policy, not the recorders that take benches.
+#[derive(Default)]
+pub(in crate::render) struct ScratchSweep {
+    tight_since: Option<Instant>,
+}
+
+impl ScratchSweep {
+    fn cutoff(&mut self, now: Instant, tight: bool) -> Option<Instant> {
+        if !tight {
+            self.tight_since = None;
+            return None;
+        }
+        let since = *self.tight_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= SCRATCH_TIGHT {
+            now.checked_sub(SCRATCH_IDLE)
+        } else {
+            None
+        }
+    }
+}
+
+/// A return can precede the submission of the list which used a bench. Only retire after ALL
+/// lists begun by the cutoff are through, and not after device removal.
+fn completed_cutoff(cutoff: Option<Instant>, through: impl FnOnce(Instant) -> bool, healthy: impl FnOnce() -> bool) -> Option<Instant> {
+    cutoff.filter(|&when| through(when) && healthy())
+}
+
+/// Preserve the newest bench for recurring work. A recorder can take and return a bench
+/// while completion is being checked; its actual return time must be rechecked under the pool lock.
+fn cold_bench<T>(pool: &[T], cutoff: Instant, returned: impl Fn(&T) -> Instant) -> Option<usize> {
+    if pool.len() <= 1 {
+        return None;
+    }
+    pool.iter().enumerate().filter(|(_, b)| returned(b) <= cutoff).min_by_key(|(_, b)| returned(b)).map(|(i, _)| i)
+}
+
+#[test]
+fn rt_scratch_trim_is_explicitly_opt_in() {
+    for value in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("unknown")] {
+        assert_eq!(wanted_scratch_mode(value), ScratchMode::Off);
+    }
+    assert_eq!(wanted_scratch_mode(Some(" TRACE ")), ScratchMode::Trace);
+    for value in ["trim", "1", "yes", "on", "true"] {
+        assert_eq!(wanted_scratch_mode(Some(value)), ScratchMode::Trim);
+    }
+}
+
+#[test]
+fn rt_scratch_pressure_must_be_sustained_and_restarts_after_relief() {
+    use std::time::Duration;
+    let now = Instant::now() + SCRATCH_IDLE;
+    let mut sweep = ScratchSweep::default();
+    assert_eq!(sweep.cutoff(now, false), None);
+    assert_eq!(sweep.cutoff(now, true), None);
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(1), true), None);
+    assert_eq!(sweep.cutoff(now + SCRATCH_TIGHT, true), Some(now + SCRATCH_TIGHT - SCRATCH_IDLE));
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(3), false), None);
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(4), true), None);
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(5), true), None);
+    assert_eq!(sweep.cutoff(now + Duration::from_secs(6), true), Some(now + Duration::from_secs(6) - SCRATCH_IDLE));
+}
+
+#[test]
+fn rt_scratch_retirement_requires_completed_lists_and_a_healthy_device() {
+    let now = Instant::now();
+    assert_eq!(completed_cutoff(None, |_| panic!("nothing to check"), || panic!("nothing to check")), None);
+    assert_eq!(completed_cutoff(Some(now), |at| { assert_eq!(at, now); false }, || panic!("old work is still pending")), None);
+    assert_eq!(completed_cutoff(Some(now), |_| true, || false), None);
+    assert_eq!(completed_cutoff(Some(now), |at| at == now, || true), Some(now));
+}
+
+#[test]
+fn rt_scratch_trim_preserves_a_warm_bench_and_rechecks_its_return_time() {
+    use std::time::Duration;
+    let now = Instant::now() + SCRATCH_IDLE;
+    let cutoff = now - SCRATCH_IDLE;
+    let old = cutoff - Duration::from_millis(1);
+    let warm = cutoff + Duration::from_millis(1);
+    let returned = |when: &Instant| *when;
+    assert_eq!(cold_bench(&[], cutoff, returned), None);
+    assert_eq!(cold_bench(&[old], cutoff, returned), None);
+    assert_eq!(cold_bench(&[warm, now], cutoff, returned), None);
+    assert_eq!(cold_bench(&[warm, cutoff], cutoff, returned), Some(1));
+    assert_eq!(cold_bench(&[old, cutoff], cutoff, returned), Some(0));
+    // A return racing the completion check has a newer timestamp and is ineligible.
+    assert_eq!(cold_bench(&[now, warm], cutoff, returned), None);
+}
+
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
@@ -480,17 +595,86 @@ fn split(va: u64) -> (u64, u32) {
 
 impl Renderer {
     fn build_bench(&self, bytes: u64, queue: BenchQueue) -> Result<Bench, String> {
+        let trace = scratch_mode() != ScratchMode::Off;
+        let counts = &self.rays.counts;
+        if trace {
+            counts.bench_requested_max.fetch_max(bytes, Relaxed);
+        }
         if vram_trim() {
             let mut pool = self.space.benches.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(bench) = take_bench(&mut pool, bytes, queue, |when| self.lists.through(when)) {
+                if trace {
+                    counts.bench_hits.fetch_add(1, Relaxed);
+                }
                 return Ok(bench);
             }
         }
+        if trace {
+            counts.bench_misses.fetch_add(1, Relaxed);
+        }
         let bytes = bytes.next_power_of_two().max(BENCH);
         let buffer = rays::own_buffer(&self.device, bytes)?;
+        if trace {
+            counts.bench_allocated.fetch_add(1, Relaxed);
+            counts.bench_allocated_bytes.fetch_add(bytes, Relaxed);
+        }
         // SAFETY: a plain query.
         let va = unsafe { buffer.GetGPUVirtualAddress() };
         Ok(Bench { buffer, va, bytes, used: 0 })
+    }
+
+    /// Examine the shared pool once a second, on the existing pipeline worker. The default path
+    /// does no work here. Trace mode observes the same candidates without retiring resources.
+    pub(in crate::render) fn sweep_scratch(&self, sweep: &mut ScratchSweep, turn: u64) {
+        let mode = scratch_mode();
+        if mode == ScratchMode::Off {
+            return;
+        }
+        let now = Instant::now();
+        let tight = super::super::limit::pressure() == super::super::limit::Pressure::Tight;
+        let cutoff = sweep.cutoff(now, vram_trim() && tight);
+        let cutoff = completed_cutoff(cutoff, |when| self.lists.through(when), || {
+            // SAFETY: a plain query of the renderer's device. A removed device may signal fences without finishing work.
+            unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+        });
+        let (mut eligible_bytes, mut retired) = (0, None);
+        if let Some(cutoff) = cutoff {
+            let mut pool = self.space.benches.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = cold_bench(&pool, cutoff, |b| b.returned) {
+                eligible_bytes = pool[i].bytes;
+                if mode == ScratchMode::Trim {
+                    retired = Some(pool.swap_remove(i));
+                }
+            }
+        }
+        let counts = &self.rays.counts;
+        if let Some(retired) = retired {
+            counts.bench_trimmed.fetch_add(1, Relaxed);
+            counts.bench_trimmed_bytes.fetch_add(retired.bytes, Relaxed);
+            // Never release the COM resource while holding the pool lock.
+            drop(retired);
+        }
+        // Cumulative allocation metrics, not a measurement of physical residency. No per-build logging.
+        if turn.is_multiple_of(5) {
+            let (count, capacity, oldest) = {
+                let pool = self.space.benches.lock().unwrap_or_else(|e| e.into_inner());
+                (pool.len(), pool.iter().map(|b| b.bytes).sum::<u64>(), pool.iter().map(|b| now.saturating_duration_since(b.returned).as_millis()).max().unwrap_or(0))
+            };
+            let n = |v: &AtomicU64| v.load(Relaxed);
+            tracing::info!(
+                "PC renderer: RT scratch {mode:?}: tight={tight} pool_buffers={count} pool_bytes={capacity} oldest_return_ms={oldest} eligible_bytes={eligible_bytes}; \
+                 max_pool_request_bytes={} pool_hits={} pool_misses={} allocations={} allocated_bytes={} returns={} returned_bytes={} trims={} trimmed_bytes={}",
+                n(&counts.bench_requested_max),
+                n(&counts.bench_hits),
+                n(&counts.bench_misses),
+                n(&counts.bench_allocated),
+                n(&counts.bench_allocated_bytes),
+                n(&counts.bench_returns),
+                n(&counts.bench_returned_bytes),
+                n(&counts.bench_trimmed),
+                n(&counts.bench_trimmed_bytes),
+            );
+        }
     }
 
     /// Native structure records normally contain the GPU address directly. A
@@ -514,6 +698,10 @@ impl Recorder {
     fn return_bench(&mut self, queue: BenchQueue) {
         if vram_trim() && self.apart.is_empty() && let Some(bench) = self.bench.take() {
             let r = self.shared();
+            if scratch_mode() != ScratchMode::Off {
+                r.rays.counts.bench_returns.fetch_add(1, Relaxed);
+                r.rays.counts.bench_returned_bytes.fetch_add(bench.bytes, Relaxed);
+            }
             let excess = put_bench(&mut r.space.benches.lock().unwrap_or_else(|e| e.into_inner()), bench, queue);
             if let Some(buffer) = excess {
                 // The list can still be open. Use the same delayed retirement as a grown bench.
@@ -1317,6 +1505,62 @@ mod tests {
         let reused = take_bench(&mut pool, 256, BenchQueue::Graphics, through).unwrap();
         assert_eq!((reused.va, reused.used), (va, 0));
         assert_eq!(gpu.read_buffer(&reused.buffer, 0, 256), bytes);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+
+    #[test]
+    fn idle_scratch_retirement_checks_recorded_and_submitted_work_on_every_queue() {
+        use crate::render::mapper::Mapper;
+        use crate::render::submit::{Order, Submission, Word};
+        use std::time::Duration;
+
+        let Some(gpu) = gpu() else { return };
+        let lists = Submission::new(&gpu.device, gpu.queue.clone(), Mapper::new(&gpu.device).unwrap()).unwrap();
+        for queue in [BenchQueue::Graphics, BenchQueue::Compute(1), BenchQueue::Beside] {
+            let bench = scratch(&gpu, 4096);
+            let va = bench.va;
+            let source = rays::own_buffer(&gpu.device, 256).unwrap();
+            let bytes = [0x5a; 256];
+            gpu.write_buffer(&source, 0, &bytes);
+            let open = lists.open(queue != BenchQueue::Graphics).unwrap();
+            // SAFETY: both buffers cover the copy, and the test keeps them through list completion.
+            unsafe { open.list.CopyBufferRegion(&bench.buffer, 0, &source, 0, 256) };
+            let mut pool = Vec::new();
+            assert!(put_bench(&mut pool, bench, queue).is_none());
+            let returned = pool[0].returned;
+            assert!(put_bench(&mut pool, scratch(&gpu, 4096), BenchQueue::Graphics).is_none());
+            // Give the warm bench a distinguishable timestamp without waiting.
+            pool[1].returned = returned + Duration::from_secs(1);
+            let completed = || completed_cutoff(Some(returned), |at| lists.through(at), || unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok());
+            assert_eq!(completed(), None, "recording work on {queue:?}");
+            // SAFETY: the test's own, now fully recorded.
+            unsafe { open.list.Close().unwrap() };
+            let (which, order) = match queue {
+                BenchQueue::Graphics => (0, Order::Run(open)),
+                BenchQueue::Compute(which) => (which, Order::Run(open)),
+                BenchQueue::Beside => (0, Order::Beside(open)),
+            };
+            lists.go(which, vec![order]);
+            assert_eq!(completed(), None, "unretired work on {queue:?}");
+            // Signal the batch: Run can be queued without a fence until the engine ends it.
+            let done: Arc<Word> = Arc::default();
+            lists.signal(which, &done, 1);
+            assert_eq!(completed(), None, "submitted work on {queue:?}");
+            let began = Instant::now();
+            while completed().is_none() || done.now() != 1 {
+                assert!(began.elapsed() < Duration::from_secs(5), "scratch on {queue:?} did not retire");
+                lists.land();
+                std::thread::yield_now();
+            }
+            let i = cold_bench(&pool, completed().unwrap(), |b| b.returned).unwrap();
+            let idle = pool.swap_remove(i);
+            assert_eq!(idle.va, va);
+            assert_eq!(gpu.read_buffer(&idle.buffer, 0, 256), bytes);
+            drop(idle);
+            assert_eq!(pool.len(), 1);
+            assert!(cold_bench(&pool, Instant::now() + SCRATCH_IDLE, |b| b.returned).is_none());
+        }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 

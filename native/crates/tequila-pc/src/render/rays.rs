@@ -396,6 +396,16 @@ pub(crate) struct Counts {
     pub(super) early: AtomicU64,
     /// The engine's room for the corners of moving objects.
     pub(super) corners: room::Fill,
+    /// Cumulative scratch pool diagnostics, recorded only when explicitly requested.
+    pub(super) bench_requested_max: AtomicU64,
+    pub(super) bench_hits: AtomicU64,
+    pub(super) bench_misses: AtomicU64,
+    pub(super) bench_allocated: AtomicU64,
+    pub(super) bench_allocated_bytes: AtomicU64,
+    pub(super) bench_returns: AtomicU64,
+    pub(super) bench_returned_bytes: AtomicU64,
+    pub(super) bench_trimmed: AtomicU64,
+    pub(super) bench_trimmed_bytes: AtomicU64,
 }
 
 /// Batches that wait behind the one being freed, at the most.

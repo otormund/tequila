@@ -1167,6 +1167,7 @@ mod transfer;
 use transfer::{Asking, Queries, Uploads};
 #[path = "structures.rs"]
 mod structures;
+pub(super) use structures::ScratchSweep;
 #[path = "estimate.rs"]
 pub(crate) mod estimate;
 use estimate::{Estimate, Role};

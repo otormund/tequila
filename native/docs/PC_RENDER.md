@@ -653,6 +653,12 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   word it writes, which is all another queue can wait for. The end of a batch is told to the engine only when the builds that were sent in it are
   through too. A structure used in the list it is built in is built there, as before.
   `LARP_T4_P78_BUILDS=1` turns it on; without it they are built in the engine's order. (The idea is the classic version's, `crates/larp-gpu/src/t4.rs`.)
+* **Returned scratch benches.** The renderer normally keeps up to two committed scratch buffers for reuse by the recorders.
+  Experimental `LARP_PC_RT_SCRATCH_TRIM=trace` reports their pool size, return age, eligible bytes, pool requests, allocations, and returns about every five
+  seconds without changing retention. `LARP_PC_RT_SCRATCH_TRIM=trim` (or `1`) also releases at most the oldest spare after 30 seconds since return
+  and at least two seconds of sampled tight memory pressure, provided all older lists have finished across every queue and the device is healthy.
+  Each trim leaves at least one returned bench for reuse; no GPU wait is introduced. The switch is off by default, and `LARP_PC_VRAM_TRIM_OPT=0` disables retirement.
+  Logged bytes are requested or allocated capacity, not measured physical residency; compare the trace and trim modes on the same hardware and route.
 * **What cannot be built** becomes an empty structure and is counted, so that rays come through.
 * **An entry's address says nothing about which structure it is.** The engine keeps its entries (one a structure) in two pairs of hash tables and
   carries those in use over from one half to the other each frame, so the place an entry stood in belongs to somebody else soon after. What was not

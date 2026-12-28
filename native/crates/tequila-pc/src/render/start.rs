@@ -29,7 +29,7 @@ use super::prepare;
 use super::programs::Programs;
 use super::raw;
 use super::raw_shadows;
-use super::recorder::Renderer;
+use super::recorder::{Renderer, ScratchSweep};
 use super::sampler_places::{self, Held};
 use super::screen::{Asked, Screen};
 use super::space::Space;
@@ -235,6 +235,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let mut tell = std::env::var("LARP_PC_RENDER_LEARN").is_ok_and(|v| v.trim() == "0").then(|| device.clone());
         let turns = move || {
             let (mut driver_last, mut driver_threads) = (None, Default::default());
+            let mut scratch = ScratchSweep::default();
             let (mut stall, mut paging) = (slow::Stall::asked(Instant::now()), slow::Paging::new(Instant::now()));
             for turn in 0u64.. {
                 std::thread::sleep(TURN);
@@ -259,6 +260,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
                 }
                 // SAFETY: a draw has a pipeline in its list, or is through with it, within microseconds; or the title stands still for good.
                 unsafe { r.programs.turn(&|when| lists.through(when)) };
+                r.sweep_scratch(&mut scratch, turn);
             }
         };
         thread("pc-pipelines".into(), Box::new(turns))?;
