@@ -304,7 +304,7 @@ struct Place {
 
 /// Bounded, opt-in allocation trace. Place is a heap-local offset, never a GPU or title address.
 /// This records successful placement/return events, not failed requests, physical residency or actual empty-heap reclamation.
-/// Capture separately from performance measurements. Only a nontruncated stream with its final marker is complete.
+/// A live snapshot describes only the prefix up to that flush. Only Drop can mark the end of the card's lifetime.
 const HEAP_TRACE_LIMIT: usize = 16_384;
 
 #[derive(Clone, Copy, Debug)]
@@ -778,6 +778,8 @@ impl Card {
             t.announced_truncation |= truncated;
             (std::mem::take(&mut t.events), truncated, t.seen)
         };
+        // One streaming worker flushes each card. Its watermark follows that batch's events in the log.
+        let snapshot = !events.is_empty() || truncated;
         for (seq, event) in events {
             let p = event.place;
             tracing::info!(
@@ -787,6 +789,10 @@ impl Card {
         }
         if truncated {
             tracing::info!("PC renderer: file heap allocation trace truncated after {HEAP_TRACE_LIMIT} events");
+        }
+        if snapshot {
+            let recorded = seen.min(HEAP_TRACE_LIMIT);
+            tracing::info!("PC renderer: file heap allocation trace snapshot: recorded={recorded} seen={seen} truncated={}", seen > recorded);
         }
         if finished {
             tracing::info!("PC renderer: file heap allocation trace ended: {seen} events, complete={}", seen <= HEAP_TRACE_LIMIT);
@@ -2046,6 +2052,51 @@ mod tests {
             }
             assert_eq!(gpu.complaints(), Vec::<String>::new());
         }
+    }
+
+    #[test]
+    fn a_live_worker_marks_the_captured_heap_prefix_once() {
+        use tracing::{Event, Level, Metadata, Subscriber, span, subscriber};
+
+        // Capture the worker's real event order without changing the process-wide subscriber.
+        #[derive(Default)]
+        struct Log(Arc<Mutex<Vec<String>>>);
+        impl Subscriber for Log {
+            fn register_callsite(&self, _: &'static Metadata<'static>) -> subscriber::Interest {
+                subscriber::Interest::sometimes()
+            }
+            fn enabled(&self, m: &Metadata<'_>) -> bool { *m.level() == Level::INFO }
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id { span::Id::from_u64(1) }
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
+            fn event(&self, e: &Event<'_>) {
+                e.record(&mut |f: &tracing::field::Field, v: &dyn std::fmt::Debug| {
+                    if f.name() == "message" {
+                        let line = format!("{v:?}");
+                        if line.starts_with("PC renderer: file heap") { lock(&self.0).push(line); }
+                    }
+                });
+            }
+        }
+
+        let Some(gpu) = required_gpu() else { return };
+        let card = Card::with(&gpu.device, Options { heap_trace: true, ..Options::new() }).unwrap();
+        let place = card.take(0, STEP[0], &Weak::new(), false, None).unwrap().unwrap().1;
+        let log = Log::default();
+        let lines = log.0.clone();
+        subscriber::with_default(log, || {
+            let worker = Worker::default();
+            worker.tidy(&card);
+            worker.tidy(&card); // No new events: no repeated marker.
+            card.give(place);
+            worker.tidy(&card);
+        });
+        let lines = lock(&lines);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert!(lines[0].contains("seq=0 ") && lines[1].ends_with("snapshot: recorded=1 seen=1 truncated=false"));
+        assert!(lines[2].contains("seq=1 ") && lines[3].ends_with("snapshot: recorded=2 seen=2 truncated=false"));
     }
 
     #[test]

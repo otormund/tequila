@@ -345,9 +345,12 @@ headroom do not change. Compare identical workloads before choosing a heap size:
 `LARP_PC_FILES_CARD_HEAP_TRACE=1` writes a bounded prefix of successful placement and return events to the info log. Sequence numbers, heap-local
 offsets and sizes identify allocation lifetimes without title addresses. Failed/no-placement requests and actual empty-heap reclamation are not
 recorded; this stream alone is not an exact allocator replay or GPU-residency measurement. Run tracing separately from performance benchmarks,
-since logging can add work to the streaming thread. Require an end marker with `complete=true` and no skipped sequence numbers for a complete
-recording of the captured card lifetime; the marker may be absent if the process terminates before the card is dropped. A trace reporting
-truncation is only a prefix.
+since logging can add work to the streaming thread. During periodic cleanup the worker writes a `snapshot` after draining new events, and once
+when truncation is first observed. For a replayable prefix, choose a snapshot with `truncated=false`, require `recorded=seen` and every sequence
+number from zero through `recorded - 1` before the marker. It covers only that point in the capture, not subsequent events or the full session.
+At most 16,384 events are recorded; a truncated snapshot reports how many were seen when sampled, not all their details. An optional end marker
+with `complete=true` and no gaps covers the card's entire lifetime. Normal process exit need not drop the streaming worker's card, so a missing end
+marker is expected; ignore unmarked trailing events when using a snapshot.
 
 **Nobody hands a slot what it is to show.** A slot hears "look again" and looks itself, under its own lock (`Shows::arrived`, `awaited`: they get a
 function to ask, not an answer). Two threads that each carry an answer of their own time to a slot may arrive in the wrong order: the older one stood
