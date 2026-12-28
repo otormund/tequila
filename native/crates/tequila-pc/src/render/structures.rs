@@ -41,9 +41,19 @@ const SCRATCH_TIGHT: std::time::Duration = std::time::Duration::from_secs(2);
 #[derive(Default)]
 pub(in crate::render) struct ScratchSweep {
     tight_since: Option<Instant>,
+    // A persistent spare may be observed in many ticks; count observations, not allocations.
+    eligible_samples: u64,
+    max_eligible_bytes: u64,
 }
 
 impl ScratchSweep {
+    fn observe_eligible(&mut self, bytes: u64) {
+        if bytes != 0 {
+            self.eligible_samples = self.eligible_samples.saturating_add(1);
+            self.max_eligible_bytes = self.max_eligible_bytes.max(bytes);
+        }
+    }
+
     fn cutoff(&mut self, now: Instant, tight: bool) -> Option<Instant> {
         if !tight {
             self.tight_since = None;
@@ -71,6 +81,22 @@ fn cold_bench<T>(pool: &[T], cutoff: Instant, returned: impl Fn(&T) -> Instant) 
         return None;
     }
     pool.iter().enumerate().filter(|(_, b)| returned(b) <= cutoff).min_by_key(|(_, b)| returned(b)).map(|(i, _)| i)
+}
+
+#[test]
+fn rt_scratch_transient_eligibility_survives_report_intervals() {
+    let mut sweep = ScratchSweep::default();
+    assert_eq!((sweep.eligible_samples, sweep.max_eligible_bytes), (0, 0));
+    // An eligible spare appears between log ticks, then disappears again.
+    // The same spare observed twice is two samples, not twice its bytes saved.
+    for bytes in [0, BENCH, BENCH, 0, 0] {
+        sweep.observe_eligible(bytes);
+    }
+    assert_eq!((sweep.eligible_samples, sweep.max_eligible_bytes), (2, BENCH));
+    for bytes in [BENCH * 2, 0, BENCH, 0, 0] {
+        sweep.observe_eligible(bytes);
+    }
+    assert_eq!((sweep.eligible_samples, sweep.max_eligible_bytes), (4, BENCH * 2));
 }
 
 #[test]
@@ -647,6 +673,8 @@ impl Renderer {
                 }
             }
         }
+        // Observe every enabled sweep, even when no report is due.
+        sweep.observe_eligible(eligible_bytes);
         let counts = &self.rays.counts;
         if let Some(retired) = retired {
             counts.bench_trimmed.fetch_add(1, Relaxed);
@@ -661,8 +689,9 @@ impl Renderer {
                 (pool.len(), pool.iter().map(|b| b.bytes).sum::<u64>(), pool.iter().map(|b| now.saturating_duration_since(b.returned).as_millis()).max().unwrap_or(0))
             };
             let n = |v: &AtomicU64| v.load(Relaxed);
+            let (eligible_samples, max_eligible_bytes) = (sweep.eligible_samples, sweep.max_eligible_bytes);
             tracing::info!(
-                "PC renderer: RT scratch {mode:?}: tight={tight} pool_buffers={count} pool_bytes={capacity} oldest_return_ms={oldest} eligible_bytes={eligible_bytes}; \
+                "PC renderer: RT scratch {mode:?}: tight={tight} pool_buffers={count} pool_bytes={capacity} oldest_return_ms={oldest} eligible_bytes={eligible_bytes} eligible_samples={eligible_samples} max_eligible_bytes={max_eligible_bytes}; \
                  max_pool_request_bytes={} pool_hits={} pool_misses={} allocations={} allocated_bytes={} returns={} returned_bytes={} trims={} trimmed_bytes={}",
                 n(&counts.bench_requested_max),
                 n(&counts.bench_hits),
