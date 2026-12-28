@@ -1419,9 +1419,7 @@ impl Files {
     fn trim(&self) {
         let (budget, pressure) = self.card.budget();
         pressure.publish();
-        if let Some((room, used)) = budget {
-            self.card.fetch_back(super::strayed::bytes(), used, room);
-        }
+        self.card.fetch_back(budget);
         let (all, spare, beside) = self.card.usage();
         let mut retired = Vec::new();
         let mut books = self.books();

@@ -607,6 +607,16 @@ enum Move {
     Fragment,
     OnlyFree,
     Turn,
+    Recovery(Instant),
+}
+
+impl Move {
+    fn valid_for(self, since: Option<Instant>) -> bool {
+        match self {
+            Move::Recovery(campaign) => since == Some(campaign),
+            _ => true,
+        }
+    }
 }
 
 pub(super) struct Card {
@@ -860,7 +870,7 @@ impl Card {
                 {
                     h.closing = Some(Instant::now());
                     closing = 1;
-                    moves.extend(h.of.values().map(|t| (t.clone(), Move::Turn)));
+                    moves.extend(h.of.values().map(|t| (t.clone(), Move::Recovery(since))));
                 }
                 busy |= closing > 0;
                 continue;
@@ -892,39 +902,44 @@ impl Card {
             queued.push_front(item);
         }
         queued.extend(moves);
-        if since.is_some() && !busy {
+        if let Some(campaign) = since && !busy && self.moving() == Some(campaign) {
             let mut back = lock(&self.back);
-            if let (Back::Moving(_, outside), _) = *back {
-                back.0 = Back::Over(Instant::now(), outside);
+            if let Some(done) = finish_recovery(back.0, campaign, Instant::now()) {
+                back.0 = done;
             }
         }
     }
 
     /// Since when the textures move out of all heaps there were, if they do.
     fn moving(&self) -> Option<Instant> {
-        if let (Back::Moving(since, _), _) = *lock(&self.back) { Some(since) } else { None }
+        let (state @ Back::Moving(_, _), _) = *lock(&self.back) else { return None };
+        let sample = super::strayed::sample();
+        live_recovery(state, sample, Instant::now())
     }
 
     /// Moves file textures into new heaps once Windows has left enough VRAM evicted and headroom has been steady.
-    pub(super) fn fetch_back(&self, outside: u64, used: u64, room: u64) {
+    pub(super) fn fetch_back(&self, budget: Option<(u64, u64)>) {
         if crate::panels::f1::base::rig::on_wine() {
             return;
         }
+        let sample = super::strayed::sample();
+        let at = Instant::now();
         let mut back = lock(&self.back);
         let beside = limit::beside();
         let (now, stayed) = *back;
-        if let Some(next) = fetch_back_step(now, stayed, outside, used, room, beside) {
-            match next.0 {
-                Back::Moving(_, _) if !matches!(now, Back::Moving(_, _)) => {
-                    tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", outside >> 20);
+        if let Some(next) = fetch_back_step(now, stayed, sample, budget, beside, at) {
+            match (next.0, now, sample, budget) {
+                (Back::Moving(_, _), Back::Wanted(_), Some(s), _) => {
+                    tracing::info!("PC renderer: Windows moved {} MiB of the card's memory out, and there is room again: the files' textures move into new memory", s.bytes >> 20);
                 }
-                Back::No if matches!(now, Back::Over(_, _)) => {
-                    if let Back::Over(_, before) = now {
-                        tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, outside >> 20);
-                    }
+                (Back::No, Back::Over(_, before), Some(s), _) => {
+                    tracing::info!("PC renderer: of {} MiB outside the card {} are left", before >> 20, s.bytes >> 20);
                 }
-                Back::No if matches!(now, Back::Moving(_, _)) => {
+                (Back::No, Back::Moving(since, _), Some(s), Some((room, used))) if s.fresh(at) && s.valid_since <= since => {
                     tracing::info!("PC renderer: stopping evicted texture recovery because VRAM headroom dropped ({} of {} MiB used)", used >> 20, room >> 20);
+                }
+                (Back::No, Back::Moving(_, _), _, _) => {
+                    tracing::info!("PC renderer: stopping evicted texture recovery until memory readings are steady again");
                 }
                 _ => {}
             }
@@ -1779,7 +1794,7 @@ impl Worker {
         }
         let since = card.moving();
         // (Copies of whole textures nobody writes. What was in their places before is of no interest.)
-        let (mut moves, mut held) = (Vec::with_capacity(some.len()), Vec::with_capacity(some.len()));
+        let mut prepared = Vec::with_capacity(some.len());
         for (t, kind) in some {
             let Some(old) = t.there() else { continue };
             let p = old.place;
@@ -1789,9 +1804,18 @@ impl Worker {
                 && !lock(&card.heaps).all[p.kind][p.heap].as_ref().is_some_and(|h| h.closing.is_some()) {
                 continue;
             }
-            if let Some(new) = t.make(only_free, since) {
-                held.push(old);
-                moves.push((t, new));
+            // Check each recovery allocation, not just the batch's initial reading.
+            let placement_since = if matches!(kind, Move::Recovery(_)) {
+                let live = card.moving();
+                if !kind.valid_for(live) {
+                    continue;
+                }
+                live
+            } else {
+                since
+            };
+            if let Some(new) = t.make(only_free, placement_since) {
+                prepared.push((kind, old, t, new));
             } else if only_free && let Some(h) = &mut lock(&card.heaps).all[p.kind][p.heap] {
                 // Do not deny incoming textures the source's holes for STUBBORN seconds when we know it cannot empty.
                 h.closing = None;
@@ -1799,6 +1823,14 @@ impl Worker {
                 card.counts.stubborn.fetch_add(1, Relaxed);
             }
         }
+        // A reading may have failed while making destinations. Admit only still-current recovery copies to
+        // this list; discarded destinations were never submitted and return through the normal grave queue.
+        // No memory-reading lock is held while recording or sending the list.
+        let live = card.moving();
+        let (held, moves): (Vec<_>, Vec<_>) = prepared.into_iter()
+            .filter(|(kind, _, _, _)| kind.valid_for(live))
+            .map(|(_, old, t, new)| (old, (t, new)))
+            .unzip();
         if moves.is_empty() {
             return;
         }
@@ -2847,30 +2879,142 @@ mod tests {
 
     #[test]
     fn fetch_back_respects_beside_reserve_and_aborts_when_room_drops() {
+        let at = Instant::now();
         let room = 8 << 30;
         let outside = OUTSIDE + (16 << 20);
+        let sample = Some(super::super::strayed::Sample { bytes: outside, at, valid_since: at });
+        let step = |state, used, beside| fetch_back_step(state, 0, sample, Some((room, used)), beside, at);
         // 512 MiB free passes ROOM (384 MiB) but fails limit::left >= HEAP[1] when beside is enabled.
         let tight_used = room - (512 << 20);
-        assert!(fetch_back_step(Back::No, 0, outside, tight_used, room, false).is_some_and(|(s, _)| matches!(s, Back::Wanted(_))));
-        assert!(fetch_back_step(Back::No, 0, outside, tight_used, room, true).is_some_and(|(s, _)| matches!(s, Back::No)));
-        let moving = Back::Moving(Instant::now(), outside);
-        assert!(fetch_back_step(moving, 0, outside, tight_used, room, true).is_some_and(|(s, left)| matches!(s, Back::No) && left == outside));
-        assert!(fetch_back_step(moving, 0, outside, room - HEAP[1] + 1, room, false).is_some_and(|(s, left)| matches!(s, Back::No) && left == outside));
-        assert!(fetch_back_step(moving, 0, outside, room - (2 << 30), room, true).is_none());
+        assert!(step(Back::No, tight_used, false).is_some_and(|(s, _)| matches!(s, Back::Wanted(_))));
+        assert!(step(Back::No, tight_used, true).is_some_and(|(s, _)| matches!(s, Back::No)));
+        let moving = Back::Moving(at, outside);
+        assert!(step(moving, tight_used, true).is_some_and(|(s, left)| matches!(s, Back::No) && left == outside));
+        assert!(step(moving, room - HEAP[1] + 1, false).is_some_and(|(s, left)| matches!(s, Back::No) && left == outside));
+        assert!(step(moving, room - (2 << 30), true).is_none());
+    }
+
+    #[test]
+    fn stale_memory_cannot_complete_the_recovery_grace_period() {
+        let since = Instant::now();
+        let at = since + STEADY;
+        let room = 8 << 30;
+        let stale = Some(super::super::strayed::Sample { bytes: OUTSIDE, at: since, valid_since: since });
+        let result = fetch_back_step(Back::Wanted(since), 0, stale, Some((room, room - ROOM)), false, at);
+        assert!(result.is_some_and(|(s, _)| matches!(s, Back::No)));
+    }
+
+    #[test]
+    fn recovery_wait_restarts_after_an_unobserved_sampling_gap() {
+        let since = Instant::now();
+        let at = since + STEADY;
+        let room = 8 << 30;
+        let recovered = Some(super::super::strayed::Sample { bytes: OUTSIDE, at, valid_since: at - Duration::from_secs(1) });
+        let result = fetch_back_step(Back::Wanted(since), 0, recovered, Some((room, room - ROOM)), false, at);
+        assert!(result.is_some_and(|(s, _)| matches!(s, Back::Wanted(t) if t == at)));
+    }
+
+    #[test]
+    fn missing_budget_interrupts_the_recovery_grace_period() {
+        let at = Instant::now();
+        let sample = Some(super::super::strayed::Sample { bytes: OUTSIDE, at, valid_since: at });
+        let result = fetch_back_step(Back::Wanted(at), 0, sample, None, false, at);
+        assert!(result.is_some_and(|(s, _)| matches!(s, Back::No)));
+    }
+
+    #[test]
+    fn continuous_valid_memory_starts_recovery_after_ten_seconds() {
+        let since = Instant::now();
+        let room = 8 << 30;
+        let sample = |at| Some(super::super::strayed::Sample { bytes: OUTSIDE, at, valid_since: since });
+        let before = since + STEADY - Duration::from_millis(1);
+        assert!(fetch_back_step(Back::Wanted(since), 0, sample(before), Some((room, room - ROOM)), false, before).is_none());
+        let at = since + STEADY;
+        assert!(fetch_back_step(Back::Wanted(since), 0, sample(at), Some((room, room - ROOM)), false, at)
+            .is_some_and(|(s, _)| matches!(s, Back::Moving(t, _) if t == at)));
+    }
+
+    #[test]
+    fn old_recovery_queue_items_cannot_start_when_readings_fail_or_a_new_campaign_begins() {
+        let since = Instant::now();
+        let at = since + Duration::from_secs(1);
+        let outside = OUTSIDE + (16 << 20);
+        let moving = Back::Moving(since, outside);
+        let valid = Some(super::super::strayed::Sample { bytes: outside, at, valid_since: since });
+        let recovered = Some(super::super::strayed::Sample { bytes: outside, at, valid_since: at });
+        assert!(Move::Recovery(since).valid_for(live_recovery(moving, valid, at)));
+        assert!(!Move::Recovery(since).valid_for(live_recovery(moving, None, at)));
+        assert!(!Move::Recovery(since).valid_for(live_recovery(moving, recovered, at)));
+        assert!(!Move::Recovery(since).valid_for(Some(at)));
+        assert!(Move::Turn.valid_for(None));
+        assert!(Move::Fragment.valid_for(None));
+        assert!(Move::OnlyFree.valid_for(None));
+        let stayed = 16 << 20;
+        assert!(fetch_back_step(moving, stayed, recovered, Some((8 << 30, 0)), false, at)
+            .is_some_and(|(s, bytes)| matches!(s, Back::No) && bytes == stayed));
+        assert!(fetch_back_step(moving, stayed, valid, None, false, at)
+            .is_some_and(|(s, bytes)| matches!(s, Back::No) && bytes == stayed));
+    }
+
+    #[test]
+    fn prepared_recovery_moves_must_still_be_current_at_admission() {
+        let since = Instant::now();
+        let at = since + Duration::from_secs(1);
+        let outside = OUTSIDE;
+        let moving = Back::Moving(since, outside);
+        let valid = Some(super::super::strayed::Sample { bytes: outside, at, valid_since: since });
+        let prepared = [Move::Recovery(since), Move::Turn];
+        assert!(prepared[0].valid_for(live_recovery(moving, valid, at)));
+        let admitted: Vec<_> = prepared.into_iter().filter(|kind| kind.valid_for(live_recovery(moving, None, at))).collect();
+        assert!(admitted.len() == 1 && admitted[0] == Move::Turn);
+        let newer = Back::Moving(at, outside);
+        let fresh = Some(super::super::strayed::Sample { bytes: outside, at, valid_since: at });
+        assert!(!prepared[0].valid_for(live_recovery(newer, fresh, at)));
+        assert!(finish_recovery(newer, since, at).is_none());
+        assert!(finish_recovery(newer, at, at).is_some_and(|s| matches!(s, Back::Over(t, n) if t == at && n == outside)));
     }
 }
 
-fn fetch_back_step(now: Back, stayed: u64, outside: u64, used: u64, room: u64, beside: bool) -> Option<(Back, u64)> {
+fn finish_recovery(now: Back, campaign: Instant, at: Instant) -> Option<Back> {
+    if let Back::Moving(since, outside) = now && since == campaign {
+        Some(Back::Over(at, outside))
+    } else {
+        None
+    }
+}
+
+fn live_recovery(now: Back, sample: Option<super::strayed::Sample>, at: Instant) -> Option<Instant> {
+    if let Back::Moving(since, _) = now
+        && sample.is_some_and(|s| s.fresh(at) && s.valid_since <= since)
+    {
+        Some(since)
+    } else {
+        None
+    }
+}
+
+fn fetch_back_step(
+    now: Back, stayed: u64, sample: Option<super::strayed::Sample>, budget: Option<(u64, u64)>, beside: bool, at: Instant,
+) -> Option<(Back, u64)> {
+    let Some((sample, (room, used))) = sample.filter(|s| s.fresh(at)).zip(budget) else {
+        return match now {
+            Back::Wanted(_) | Back::Moving(_, _) => Some((Back::No, stayed)),
+            _ => None,
+        };
+    };
+    let outside = sample.bytes;
     let has_left = !beside || limit::left([used, room]) >= HEAP[1] as i64;
     let wanted = |stayed: u64| outside >= stayed + OUTSIDE && used + ROOM <= room && has_left;
     let abort = used + HEAP[1] > room || !has_left;
     let next = match now {
-        Back::No if wanted(stayed) => (Back::Wanted(Instant::now()), stayed),
+        Back::No if wanted(stayed) => (Back::Wanted(at), stayed),
         Back::No => (Back::No, stayed.min(outside)),
         Back::Wanted(_) if !wanted(stayed) => (Back::No, stayed),
-        Back::Wanted(since) if since.elapsed() >= STEADY => (Back::Moving(Instant::now(), outside), stayed),
+        Back::Wanted(since) if sample.valid_since > since => (Back::Wanted(at), stayed),
+        Back::Wanted(since) if at.saturating_duration_since(since) >= STEADY => (Back::Moving(at, outside), stayed),
+        Back::Moving(since, _) if sample.valid_since > since => (Back::No, stayed),
         Back::Moving(_, _) if abort => (Back::No, outside),
-        Back::Over(at, _) if at.elapsed() >= STEADY => (Back::No, outside),
+        Back::Over(ended, _) if at.saturating_duration_since(ended) >= STEADY => (Back::No, outside),
         _ => return None,
     };
     Some(next)
