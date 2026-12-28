@@ -349,7 +349,7 @@ pub(super) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static,
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The card is through with everything recorded so long ago.
+/// Grace period for scratch resources: age alone is not proof of GPU completion.
 pub(super) const GONE: Duration = Duration::from_secs(5);
 
 /// `LARP_XESS_JITTER=negate`: to look for a slip of the sign.
@@ -371,7 +371,18 @@ fn leave(feature: Option<Feature>) {
 /// Run even if the next picture is FSR or plain. Never wait for NGX creation here.
 /// The context lock excludes new recordings with a feature once leave takes it.
 pub(super) fn sweep(through: impl Fn(Instant) -> bool) {
-    let Some(ngx) = NGX.get() else { return };
+    sweep_with(&LEFT_OTHERS, NGX.get(), through);
+}
+
+fn sweep_with<T>(others: &Mutex<Vec<(Instant, T)>>, ngx: Option<&Ngx>, through: impl Fn(Instant) -> bool) {
+    // The other contexts do not need NGX, and their destruction may call back into the renderer.
+    let done: Vec<_> = {
+        let mut retired = held_here(others);
+        retired.extract_if(.., |(since, _)| through(*since)).collect()
+    };
+    drop(done);
+
+    let Some(ngx) = ngx else { return };
     if held(&LEFT).is_empty() {
         return;
     }
@@ -406,7 +417,6 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
         // (The engine begins anew with every reset, which is when another upscaler counts.)
         let who = upscaler::who();
         if matches!(who, Who::Fsr | Who::Xess) {
-            held(&LEFT_OTHERS).retain(|(since, _)| since.elapsed() < GONE);
             let device = super::card::get().map(|card| card.device.clone()).ok_or("there is no card".to_owned());
             let made = device.and_then(|device| match who {
                 Who::Fsr => fsr::Context::new(&device, desc).map(Other::Fsr),
@@ -1474,6 +1484,62 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for SDK destruction, which may call code that needs the retirement lock.
+    struct RetiredProbe {
+        releases: Arc<AtomicUsize>,
+        others: std::sync::Weak<Mutex<Vec<(Instant, RetiredProbe)>>>,
+    }
+
+    impl Drop for RetiredProbe {
+        fn drop(&mut self) {
+            if let Some(others) = self.others.upgrade() {
+                assert!(others.try_lock().is_ok(), "destroyed under the retirement lock");
+            }
+            self.releases.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn retired_probe(others: &Arc<Mutex<Vec<(Instant, RetiredProbe)>>>, at: Instant) -> Arc<AtomicUsize> {
+        let releases = Arc::new(AtomicUsize::new(0));
+        held_here(others).push((at, RetiredProbe { releases: releases.clone(), others: Arc::downgrade(others) }));
+        releases
+    }
+
+    #[test]
+    fn a_retired_other_is_released_without_ngx_once_its_lists_are_through() {
+        let others = Arc::new(Mutex::new(Vec::new()));
+        let at = Instant::now();
+        let releases = retired_probe(&others, at);
+
+        sweep_with(&others, None, |when| when == at);
+        assert_eq!(releases.load(Relaxed), 1);
+        assert!(held_here(&others).is_empty());
+        sweep_with(&others, None, |_| true);
+        assert_eq!(releases.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn an_old_other_stays_while_any_referencing_list_is_not_through() {
+        let others = Arc::new(Mutex::new(Vec::new()));
+        let recent = Instant::now();
+        let old = recent - GONE * 2;
+        let pending = retired_probe(&others, old);
+        let complete = retired_probe(&others, recent);
+
+        sweep_with(&others, None, |_| false);
+        assert_eq!(pending.load(Relaxed), 0);
+        assert_eq!(complete.load(Relaxed), 0);
+
+        sweep_with(&others, None, |when| when == recent);
+        assert_eq!(pending.load(Relaxed), 0);
+        assert_eq!(complete.load(Relaxed), 1);
+        assert_eq!(held_here(&others).len(), 1);
+
+        sweep_with(&others, None, |_| true);
+        assert_eq!(pending.load(Relaxed), 1);
+        assert!(held_here(&others).is_empty());
+    }
 
     #[test]
     fn only_successful_evaluations_change_the_active_model_and_denoiser() {
